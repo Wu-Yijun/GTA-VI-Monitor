@@ -29,6 +29,15 @@
  * retained and marked "delisted" instead of being dropped; private efforts
  * (repo null) are shown as metadata-only rows with a "private" badge.
  *
+ * PortWatch Lab
+ * -------------
+ * Since 2026-11-30 the site's headline and race come from
+ * data/community.json (community test reports), not from tracker.json's
+ * hand-set score. Rows that map to a Lab build use the Lab score for the best
+ * RT mode that counts (25+ testers, every part measured); tracker.json's score
+ * is kept for the watchlist and for rows without a Lab build. Nuked (DMCA)
+ * builds are greyed and sorted last.
+ *
  * Fallbacks:
  *   - cache entry missing  -> the copy is taken from the deployed
  *                             archives/<name>.zip (same tree, no .git);
@@ -92,6 +101,8 @@
  * dist/index.html + dist/runners.json. The page has summary cards, search,
  * status / source / anomaly filters, sorting (also mirrored in the URL), a
  * responsive card layout, zip sizes and private / delisted / mirrored badges.
+ * Lab builds are ranked first (by Lab score), tracker rows follow (by tracker
+ * score), and nuked rows are greyed at the bottom.
  */
 
 import fs from 'node:fs';
@@ -106,6 +117,7 @@ import { pathToFileURL } from 'node:url';
 
 const ROOT = process.cwd();
 const TRACKER_URL = 'https://portwatch-vi.xyz/data/tracker.json';
+const COMMUNITY_URL = 'https://portwatch-vi.xyz/data/community.json';
 const SITE_URL = 'https://wu-yijun.github.io/GTA-VI-Monitor/';
 const CACHE_ROOT = path.join(ROOT, '.cache');
 const GOOD_ROOT = path.join(CACHE_ROOT, 'good');
@@ -154,6 +166,7 @@ const ANOMALY_LABELS = {
   mirrored: '镜像',
   delisted: '已移出 portwatch 列表',
   private_now: '已转为私有',
+  nuked: '已下架',
 };
 const MENTION = /windows|native|wine|translation|compat|runtime|layer|emulator|shim|hook|x64|rust/i;
 
@@ -485,6 +498,25 @@ async function downloadTracker(tools) {
   throw new Error(`tracker download failed: HTTP ${response ? response.status : 'network error'} (no cached tracker)`);
 }
 
+// The Lab's published scores (data/community.json). Not cached: the site
+// rewrites it every ~15 minutes, and a missing copy only costs the Lab numbers
+// for one run (tracker scores are still there).
+async function downloadCommunity() {
+  const response = await fetchWithRetry(COMMUNITY_URL, { headers: { 'User-Agent': 'gta6-runners-sync' } }, 2, 20000);
+  if (!response || !response.ok) {
+    console.warn('WARN: community.json download failed; Lab scores are unavailable this run');
+    return null;
+  }
+  try {
+    const json = await response.json();
+    if (!json || typeof json.builds !== 'object' || !json.builds) return null;
+    return json;
+  } catch (error) {
+    console.warn(`WARN: community.json parse failed: ${error.message}`);
+    return null;
+  }
+}
+
 function extractRepos(tracker) {
   const picked = [];
 
@@ -636,6 +668,100 @@ function scoreEffort(effort) {
 
   if (Number.isFinite(effort.manualScore)) score = Math.min(100, Math.max(0, effort.manualScore));
   return { score: Math.round(score * 10) / 10, reached };
+}
+
+// ---------------- PortWatch Lab views ----------------
+
+const LAB_MIN_TESTERS = 25;
+const LAB_LADDER_SHARE = 30;
+const LAB_MODES = ['on', 'off'];
+const LAB_PARTS = ['perf', 'render', 'memory'];
+const LAB_PART_FIELDS = { perf: ['fps'], render: ['render'], memory: ['vramGb', 'ramGb'] };
+
+function labModeTesters(build, mode) {
+  if (!build) return 0;
+  if (mode !== 'on' && mode !== 'off') return Math.max(labModeTesters(build, 'on'), labModeTesters(build, 'off'));
+  const m = build.modes?.[mode];
+  return (build.rt === mode ? (m?.testers ?? build.testers) : m?.testers) || 0;
+}
+
+function labModeEntry(build, mode) {
+  const m = build?.modes?.[mode];
+  if (m?.lab) return m;
+  if (build?.rt === mode && build.lab) return build;
+  return m ? { lab: { playable: m.score >= LAB_LADDER_SHARE }, gta: { fps: m.fps, render: m.render } } : null;
+}
+
+function labModeMissing(build, mode) {
+  const m = labModeEntry(build, mode);
+  if (!m?.lab?.playable) return [];
+  const has = (value) => value != null && value !== '' && Number.isFinite(+value);
+  return LAB_PARTS.filter((part) => !(LAB_PART_FIELDS[part].some((field) => has(m.gta?.[field])) || m.need?.[part] === 0));
+}
+
+function labModeCounts(build, mode) {
+  if (mode !== 'on' && mode !== 'off') return labModeCounts(build, 'on') || labModeCounts(build, 'off');
+  return labModeTesters(build, mode) >= LAB_MIN_TESTERS && labModeMissing(build, mode).length === 0;
+}
+
+// One ray-tracing mode as the site shows it (app.js: modeView).
+function labModeView(build, mode) {
+  const m = build.modes?.[mode];
+  if (build.rt === mode) return { ...build, testers: m?.testers ?? build.testers };
+  if (!(m?.testers > 0)) return null;
+  if (m.lab) return { ...build, ...m, rt: mode };
+  const playable = m.score >= LAB_LADDER_SHARE;
+  return {
+    ...build,
+    rt: mode,
+    short: true,
+    testers: m.testers,
+    gta: { fps: m.fps, render: m.render },
+    lab: { score: m.score, reached: playable ? 'playable' : null, playable },
+  };
+}
+
+// The build's best mode that counts; otherwise its best mode (unranked). One
+// entry per repository: the stronger ranked build wins when two share a repo.
+function labBuildViews(community, nukedLabIds, nukedRepos) {
+  const byRepo = new Map();
+  for (const [buildId, build] of Object.entries(community?.builds || {})) {
+    if (!build || typeof build !== 'object') continue;
+    if ((build.status ?? 'testing') !== 'testing') continue;
+    if (nukedLabIds.has(buildId)) continue;
+    if (build.repo && nukedRepos.has(build.repo.toLowerCase())) continue;
+    const views = LAB_MODES.map((mode) => labModeView(build, mode)).filter((view) => Number.isFinite(view?.lab?.score));
+    if (!views.length) continue;
+    const counting = views
+      .filter((view) => labModeCounts(build, view.rt))
+      .sort((a, b) => b.lab.score - a.lab.score || b.testers - a.testers);
+    const best = counting[0] || [...views].sort((a, b) => b.lab.score - a.lab.score || b.testers - a.testers)[0];
+    if (!best?.repo) continue;
+    const view = {
+      buildId,
+      name: build.name || buildId,
+      repo: best.repo,
+      score: Math.round(best.lab.score * 10) / 10,
+      reached: best.lab.reached || null,
+      rt: best.rt || null,
+      testers: Number(best.testers) || 0,
+      ranked: Boolean(counting[0]),
+      playable: Boolean(best.lab.playable),
+    };
+    const key = view.repo.toLowerCase();
+    const current = byRepo.get(key);
+    const better =
+      !current ||
+      (view.ranked && !current.ranked) ||
+      (view.ranked === current.ranked && view.score > current.score);
+    if (better) byRepo.set(key, view);
+  }
+  return [...byRepo.values()];
+}
+
+function rankGroupOf(rec) {
+  if (rec.nuked) return 2;
+  return rec.lab && rec.lab.ranked ? 0 : 1;
 }
 
 function trackerArchived(tracker, repoPath) {
@@ -1040,8 +1166,11 @@ function privateRecord(entry, tracker, prev) {
     sourceOnly: false,
     mirror: null,
     delisted: Boolean(entry.delisted),
+    lab: null,
+    nuked: Boolean(entry.nuked),
   };
   if (rec.delisted) rec.anomalies.push('delisted');
+  if (rec.nuked) rec.anomalies.push('nuked');
   return rec;
 }
 
@@ -1071,6 +1200,8 @@ async function syncRepo(entry, prevState, tracker, name, tools) {
     name: entry.name || (prevState && prevState.name) || null,
     delisted: Boolean(entry.delisted),
     extra: Boolean(entry.extra || (prevState && prevState.extra)),
+    lab: entry.lab || null,
+    nuked: Boolean(entry.nuked),
   };
 
   const goodDir = path.join(GOOD_ROOT, name);
@@ -1216,12 +1347,16 @@ async function syncRepo(entry, prevState, tracker, name, tools) {
   if (rec.mirror && rec.status === 'inaccessible') rec.anomalies.push('mirrored');
   if (rec.delisted) rec.anomalies.push('delisted');
   if (entry.privateNow) rec.anomalies.push('private_now');
+  if (rec.nuked) rec.anomalies.push('nuked');
 
   rec.description = descriptionFor(entry, tracker, meta, prevState);
   // Keep the curated description the one-off refresh wrote for rows that are
   // not in the tracker (GitHub's own description is often just a slogan).
   if (rec.extra && prevState && prevState.description) rec.description = prevState.description;
   rec.completion = completionScore(entry, tracker, prevState);
+  // The site's headline/race use the Lab score; tracker.json's hand-set score
+  // is the fallback for the watchlist and for rows without a Lab build.
+  if (rec.lab && Number.isFinite(rec.lab.score)) rec.completion = rec.lab.score;
 
   if (hasGood) {
     rec.files = fileCount(goodDir);
@@ -1277,6 +1412,7 @@ function fmtNum(value) {
 function sortedResults(results) {
   return [...results].sort(
     (a, b) =>
+      rankGroupOf(a) - rankGroupOf(b) ||
       (b.completion ?? 0) - (a.completion ?? 0) ||
       String(a.repo || a.name || a.id || '').localeCompare(String(b.repo || b.name || b.id || '')),
   );
@@ -1350,6 +1486,7 @@ function generatePages(results) {
   ).length;
   const mirrored = results.filter((rec) => (rec.anomalies || []).includes('mirrored')).length;
   const candidateCount = results.filter((rec) => rec.source === 'candidate').length;
+  const labCount = results.filter((rec) => rec.lab && rec.lab.ranked).length;
 
   const rows = sorted
     .map((rec, index) => {
@@ -1361,6 +1498,7 @@ function generatePages(results) {
       const hasArchive = Boolean(rec.archive);
       const isPrivate = rec.status === 'private';
       const isCandidate = rec.source === 'candidate';
+      const group = rankGroupOf(rec);
 
       const statusBadge = isPrivate
         ? '<span class="badge priv">私有</span>'
@@ -1374,13 +1512,22 @@ function generatePages(results) {
       const repoCell = rec.repo
         ? `<a href="https://github.com/${htmlEscape(rec.repo)}" target="_blank" rel="noopener">${htmlEscape(rec.repo)}</a>`
         : `<span class="private-name">${htmlEscape(rec.name || rec.id || 'private build')}</span>`;
-      const sourceTag = isCandidate ? '<span class="tag">候选</span>' : '';
+      const sourceTag = [
+        rec.source === 'lab' ? '<span class="tag lab">Lab</span>' : '',
+        isCandidate ? '<span class="tag">候选</span>' : '',
+      ].join('');
 
       const subParts = [];
       if (isPrivate) subParts.push('私有 build · 无公开仓库');
       else {
         if (rec.branch) subParts.push(rec.branch);
         if (rec.files) subParts.push(`${fmtNum(rec.files)} 文件`);
+      }
+      if (rec.lab) {
+        const rt = rec.lab.rt === 'on' ? 'RT on' : rec.lab.rt === 'off' ? 'RT off' : '';
+        subParts.push(
+          `Lab${rt ? ` ${rt}` : ''}${rec.lab.testers ? ` · ${fmtNum(rec.lab.testers)} testers` : ''}${rec.lab.ranked ? '' : ' · 待测'}`,
+        );
       }
       const sub = subParts.join(' · ');
 
@@ -1408,7 +1555,7 @@ function generatePages(results) {
       const search = `${displayName} ${rec.id || ''} ${fullDesc}`.toLowerCase();
       const empty = isPrivate ? ' empty' : '';
 
-      return `  <tr class="${isCandidate ? 'candidate' : ''}" data-status="${attrEscape(rec.status)}" data-source="${attrEscape(rec.source || '')}" data-anomalies="${attrEscape((rec.anomalies || []).join(' '))}" data-completion="${completion === null ? -1 : completion}" data-lines="${rec.codeLines ?? 0}" data-archive-lines="${rec.archiveLines ?? 0}" data-has-archive="${hasArchive ? 1 : 0}" data-name="${attrEscape(displayName.toLowerCase())}" data-search="${attrEscape(search)}">
+      return `  <tr class="${isCandidate ? 'candidate' : ''}${rec.nuked ? ' nuked' : ''}" data-status="${attrEscape(rec.status)}" data-source="${attrEscape(rec.source || '')}" data-group="${group}" data-anomalies="${attrEscape((rec.anomalies || []).join(' '))}" data-completion="${completion === null ? -1 : completion}" data-lines="${rec.codeLines ?? 0}" data-archive-lines="${rec.archiveLines ?? 0}" data-has-archive="${hasArchive ? 1 : 0}" data-name="${attrEscape(displayName.toLowerCase())}" data-search="${attrEscape(search)}">
     <td class="rank" data-label="#">${index + 1}</td>
     <td class="repo" data-label="仓库">${repoCell}${sourceTag}${sub ? `<div class="sub">${htmlEscape(sub)}</div>` : ''}</td>
     <td class="status" data-label="状态">${statusBadge}${anomalyBadges}</td>
@@ -1527,6 +1674,9 @@ td.repo a:hover { text-decoration: underline; }
 .sub-line { margin-top: .15rem; color: var(--muted); font-size: .75rem; }
 td .sub { margin-top: .15rem; color: var(--muted); font-size: .75rem; }
 .tag { display: inline-block; margin-left: .35rem; padding: .05rem .35rem; border-radius: 999px; font-size: .68rem; font-weight: 600; color: var(--muted); background: #f3f4f6; border: 1px solid var(--border); }
+.tag.lab { color: #1d4ed8; background: #eff6ff; border-color: #bfdbfe; }
+tbody tr.nuked { opacity: .55; }
+tbody tr.nuked:hover { opacity: .85; }
 td.status { min-width: 7.5rem; }
 .badge { display: inline-block; padding: .08rem .4rem; margin: 0 .15rem .15rem 0; border-radius: 999px; font-size: .7rem; font-weight: 600; white-space: nowrap; }
 .badge.ok { background: var(--okbg); color: var(--ok); }
@@ -1604,6 +1754,7 @@ footer a { color: var(--accent); }
   <div class="stat warn" title="不含「已移出 portwatch 列表」标识本身"><span class="num">${anomalyCount}</span><span class="label">异常</span></div>
   <div class="stat"><span class="num">${mirrored}</span><span class="label">镜像</span></div>
   <div class="stat"><span class="num">${candidateCount}</span><span class="label">候选</span></div>
+  <div class="stat"><span class="num">${labCount}</span><span class="label">Lab 主榜</span></div>
 </section>
 
 <section class="toolbar" id="toolbar" hidden>
@@ -1626,6 +1777,7 @@ footer a { color: var(--accent); }
       <option value="all">全部</option>
       <option value="effort">portwatch 收录</option>
       <option value="candidate">候选 / 副本</option>
+      <option value="lab">PortWatch Lab</option>
     </select>
   </div>
   <div class="field">
@@ -1639,6 +1791,7 @@ footer a { color: var(--accent); }
       <option value="code_deleted">观察</option>
       <option value="unrecoverable">不可恢复</option>
       <option value="frozen">冻结</option>
+      <option value="nuked">已下架</option>
     </select>
   </div>
   <label class="check"><input id="archive" type="checkbox"> 只看有副本</label>
@@ -1680,6 +1833,7 @@ ${rows}
   <p><b>当前行数</b>为远端最新提交的有效代码行（不含空行和整行注释）；<b>归档行数</b>为页面提供下载的副本的行数；<b>±</b> 为当前相对归档的差值，红色表示归档副本比当前多（冻结的旧副本）。</p>
   <p><b>可访问</b> 正常获取；<b>不可访问</b> 当前无法获取；<b>私有</b> portwatch 收录但没有公开仓库/代码；<b>镜像</b> 原仓库不可访问，副本来自镜像源；<b>已移出 portwatch 列表</b> 不再出现在 tracker 中，但保留；<b>已转为私有</b> 仍收录在 portwatch，但仓库已转回私有/下线，页面保留最后一版公开副本；<b>观察 n/3</b> 缩水后每轮增长 &gt;40 行才计入的恢复进度；<b>不可恢复</b> 有效行数跌破基线的 5%；<b>候选</b> 是 portwatch 未收录的候选/副本。</p>
   <p><b>GitHub ZIP</b> 副本 zip 超过 100 MB，不发布站内副本，按钮直接指向 GitHub 的 zip；该副本仍照常存入 Actions cache。</p>
+  <p><b>完成度</b>：能对上 PortWatch Lab（community.json）的 build 用 Lab 社区实测分（取计入排名的 RT 模式，需 ≥25 testers 且 perf/render/memory 三部分都测到）；其余用 portwatch tracker 的手工分。Lab 主榜行排在前面，tracker 行其次，<b>已下架</b>（DMCA 等）的行灰显并排在最后。</p>
 </details>
 
 <footer>
@@ -1761,7 +1915,10 @@ ${rows}
     if (state.sort === 'name') return (a.dataset.name || '').localeCompare(b.dataset.name || '');
     if (state.sort === 'lines') return Number(b.dataset.lines || 0) - Number(a.dataset.lines || 0);
     if (state.sort === 'archive') return Number(b.dataset.archiveLines || 0) - Number(a.dataset.archiveLines || 0);
-    return Number(b.dataset.completion || -1) - Number(a.dataset.completion || -1);
+    return (
+      Number(a.dataset.group || 1) - Number(b.dataset.group || 1) ||
+      Number(b.dataset.completion || -1) - Number(a.dataset.completion || -1)
+    );
   };
 
   const sortRows = () => {
@@ -1818,7 +1975,7 @@ ${rows}
   fs.writeFileSync(INDEX_HTML, html);
 
   const runnersJson = {
-    schema: 3,
+    schema: 4,
     metricVersion: METRIC_VERSION,
     generatedAt: generatedIso,
     trackerUrl: TRACKER_URL,
@@ -1853,6 +2010,8 @@ ${rows}
       sourceOnly: rec.sourceOnly,
       mirror: rec.mirror || null,
       extra: Boolean(rec.extra),
+      nuked: Boolean(rec.nuked),
+      lab: rec.lab || null,
     })),
   };
   fs.writeFileSync(RUNNERS_JSON, JSON.stringify(runnersJson, null, 2));
@@ -1944,6 +2103,7 @@ async function main() {
   fs.mkdirSync(ARCHIVES_DIR, { recursive: true });
 
   const { tracker, stale } = await downloadTracker(tools);
+  const community = await downloadCommunity();
   const previous = await fetchPreviousState();
 
   if (previous.metricVersion !== null && previous.metricVersion !== METRIC_VERSION) {
@@ -1961,9 +2121,31 @@ async function main() {
   const previousRecords = Object.values(previous.repos);
   const { entries, retainedPrivate } = mergeEntries(trackerEntries, previousRecords, stale);
 
+  const nukedLabIds = new Set((tracker.nukedBuilds || []).map((item) => item && item.lab).filter(Boolean));
+  const nukedEffortIds = new Set((tracker.nukedBuilds || []).map((item) => item && item.effort).filter(Boolean));
+  const nukedRepos = new Set(
+    (tracker.nukedBuilds || []).map((item) => item && item.repo && item.repo.toLowerCase()).filter(Boolean),
+  );
+  const isNuked = (entry) =>
+    Boolean((entry.id && nukedEffortIds.has(entry.id)) || (entry.repo && nukedRepos.has(entry.repo.toLowerCase())));
+
+  const labViews = labBuildViews(community, nukedLabIds, nukedRepos);
+  const labByRepo = new Map(labViews.map((view) => [view.repo.toLowerCase(), view]));
+  for (const entry of entries) {
+    entry.nuked = isNuked(entry);
+    if (entry.repo) {
+      const lab = labByRepo.get(entry.repo.toLowerCase());
+      if (lab) entry.lab = lab;
+    }
+  }
+  for (const lab of labViews) {
+    if (entries.some((entry) => entry.repo && entry.repo.toLowerCase() === lab.repo.toLowerCase())) continue;
+    entries.push({ repo: lab.repo, source: 'lab', id: lab.buildId, name: lab.name, lab, nuked: false });
+  }
+
   const names = assignNames(entries.filter((entry) => entry.repo));
   console.log(
-    `Repositories: ${entries.length} (+${retainedPrivate.length} retained private); previous state: ${previousRecords.length}; cache: ${tools.enabled ? 'on' : 'off'}; tracker: ${stale ? 'stale cache' : 'live'}`,
+    `Repositories: ${entries.length} (+${retainedPrivate.length} retained private); previous state: ${previousRecords.length}; cache: ${tools.enabled ? 'on' : 'off'}; tracker: ${stale ? 'stale cache' : 'live'}; Lab: ${labViews.length} builds (${labViews.filter((view) => view.ranked).length} ranked)${community ? '' : ' (unavailable)'}`,
   );
 
   const results = [];
@@ -2002,13 +2184,16 @@ async function main() {
         archiveUrl: null,
         renamedTo: null,
         description: entry.repo,
-        completion: null,
+        completion: entry.lab ? entry.lab.score : null,
         archived: false,
         sourceOnly: false,
         mirror: (prev && prev.mirror) || null,
         delisted: Boolean(entry.delisted),
+        lab: entry.lab || null,
+        nuked: Boolean(entry.nuked),
       };
       if (entry.delisted) rec.anomalies.push('delisted');
+      if (entry.nuked) rec.anomalies.push('nuked');
     }
     results.push(rec);
 
@@ -2037,6 +2222,10 @@ async function main() {
 
   for (const rec of retainedPrivate) {
     if (rec.delisted) rec.anomalies = Array.from(new Set([...(rec.anomalies || []), 'delisted']));
+    if (rec.id && nukedEffortIds.has(rec.id)) {
+      rec.nuked = true;
+      rec.anomalies = Array.from(new Set([...(rec.anomalies || []), 'nuked']));
+    }
     results.push(rec);
   }
 
@@ -2079,6 +2268,8 @@ export {
   makeArchive,
   makeCacheTools,
   mergeEntries,
+  labBuildViews,
+  rankGroupOf,
   pruneDiagnostics,
   pruneMedia,
 };

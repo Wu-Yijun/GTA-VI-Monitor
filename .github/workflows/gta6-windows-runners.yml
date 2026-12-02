@@ -4,7 +4,9 @@ name: GTA6 Windows Runners
 # A cron-job.org trigger dispatches it on a schedule.
 #
 # Every run:
-#   1. Re-downloads https://portwatch-vi.xyz/data/tracker.json and parses it.
+#   1. Re-downloads https://portwatch-vi.xyz/data/tracker.json and
+#      data/community.json (PortWatch Lab scores; since 2026-11-30 they drive
+#      the site's headline and race, while tracker.json drives the watchlist).
 #   2. Uses one GitHub Actions cache entry per repository
 #      (key gta6-repo-v1-<owner>__<name>-<sha>, path .cache/good/<name>).
 #      The last accepted copy is restored from that entry; a new entry is only
