@@ -2036,7 +2036,7 @@ function assignNames(entries) {
 
 // ---------------- main ----------------
 
-function mergeEntries(trackerEntries, previousRecords, stale = false) {
+function mergeEntries(trackerEntries, previousRecords, stale = false, labByRepo = null) {
   const previousPublicIds = new Set(previousRecords.filter((rec) => rec.repo && rec.id).map((rec) => rec.id));
   const newByKey = new Map(trackerEntries.map((entry) => [keyOfEntry(entry), entry]));
   const newById = new Map(trackerEntries.filter((entry) => entry.id).map((entry) => [entry.id, entry]));
@@ -2075,12 +2075,15 @@ function mergeEntries(trackerEntries, previousRecords, stale = false) {
     if (!next && newByKey.has(keyOf(rec))) continue; // still listed under the same key
     if (next && !next.repo && !rec.repo) continue; // still private under the same key
     if (rec.repo) {
+      // A PortWatch Lab build is not part of tracker.json, so "not in the
+      // tracker" must not mark it delisted while the Lab still lists it.
+      const listedInLab = Boolean(rec.repo && labByRepo && labByRepo.has(rec.repo.toLowerCase()));
       entries.push({
         repo: rec.repo,
         source: rec.source || 'retained',
         id: rec.id || null,
         name: rec.name || null,
-        delisted: nowPrivate ? false : Boolean(rec.delisted) || !stale,
+        delisted: listedInLab ? false : nowPrivate ? false : Boolean(rec.delisted) || !stale,
         privateNow: nowPrivate,
         prev: rec,
       });
@@ -2119,7 +2122,6 @@ async function main() {
   if (!trackerEntries.length) throw new Error('tracker produced no repositories');
 
   const previousRecords = Object.values(previous.repos);
-  const { entries, retainedPrivate } = mergeEntries(trackerEntries, previousRecords, stale);
 
   const nukedLabIds = new Set((tracker.nukedBuilds || []).map((item) => item && item.lab).filter(Boolean));
   const nukedEffortIds = new Set((tracker.nukedBuilds || []).map((item) => item && item.effort).filter(Boolean));
@@ -2131,11 +2133,18 @@ async function main() {
 
   const labViews = labBuildViews(community, nukedLabIds, nukedRepos);
   const labByRepo = new Map(labViews.map((view) => [view.repo.toLowerCase(), view]));
+
+  const { entries, retainedPrivate } = mergeEntries(trackerEntries, previousRecords, stale, labByRepo);
   for (const entry of entries) {
     entry.nuked = isNuked(entry);
     if (entry.repo) {
       const lab = labByRepo.get(entry.repo.toLowerCase());
-      if (lab) entry.lab = lab;
+      if (lab) {
+        entry.lab = lab;
+        // Still listed on the Lab: clear a stale "delisted" flag left by an
+        // earlier run that treated Lab-only rows as tracker removals.
+        entry.delisted = false;
+      }
     }
   }
   for (const lab of labViews) {
