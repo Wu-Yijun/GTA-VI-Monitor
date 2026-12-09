@@ -36,7 +36,9 @@
  * hand-set score. Rows that map to a Lab build use the Lab score for the best
  * RT mode that counts (25+ testers, every part measured); tracker.json's score
  * is kept for the watchlist and for rows without a Lab build. Nuked (DMCA)
- * builds are greyed and sorted last.
+ * builds are greyed and sorted last. Lab builds hosted outside GitHub (e.g.
+ * codefloe.com) are shown as "external" rows: Lab score and a link only, no
+ * clone or archive.
  *
  * Fallbacks:
  *   - cache entry missing  -> the copy is taken from the deployed
@@ -46,12 +48,13 @@
  *   - both missing         -> an accessible repository is re-cloned
  *                             (no shrink detection possible for that run).
  *
- * Large copies
- * ------------
- * A copy whose zip exceeds 100 MB is still stored in the per-repository cache,
- * but it is not published as a Pages asset: the row links to GitHub's own
- * archive zip instead. This only applies while the repository is accessible
- * and not frozen; otherwise the old copy keeps being served.
+ * Large / stale copies
+ * --------------------
+ * A copy is still stored in the per-repository cache, but not published as a
+ * Pages asset, when its zip exceeds 100 MB or the repository had no push for
+ * five days: the row links to GitHub's own archive zip instead. This only
+ * applies while the repository is accessible and not frozen; a frozen row
+ * keeps serving its old copy.
  *
  * Diagnostics logs
  * ----------------
@@ -144,6 +147,11 @@ const MAX_FILE_BYTES = 2 * 1024 * 1024;
 // A larger copy stays in the cache but is not uploaded to Pages (GitHub's zip
 // is linked instead).
 const ARCHIVE_SIZE_LIMIT = 100 * 1024 * 1024;
+// A copy whose last push is this old is not packaged for the page either; the
+// row links to GitHub's own zip instead (keeps the Pages artifact small).
+const STALE_ARCHIVE_MS = 5 * 24 * 60 * 60 * 1000;
+const GITHUB_REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+const isGithubRepo = (repo) => typeof repo === 'string' && GITHUB_REPO_RE.test(repo);
 // Oversized diagnostics logs (*.txt, *.gz under any diagnostics/ directory) are
 // replaced by a short pointer note before the archive is built.
 const DIAGNOSTICS_FILE_LIMIT = 64 * 1024;
@@ -779,7 +787,7 @@ async function fetchRepoMeta(repoPath) {
   const headers = { 'User-Agent': 'gta6-runners-sync', Accept: 'application/vnd.github+json' };
   if (process.env.GITHUB_TOKEN) headers.Authorization = `Bearer ${process.env.GITHUB_TOKEN}`;
   const response = await fetchWithRetry(`https://api.github.com/repos/${repoPath}`, { headers }, 2, 15000);
-  if (!response || !response.ok) return { archived: false, description: null, fullName: null };
+  if (!response || !response.ok) return { archived: false, description: null, fullName: null, pushedAt: null };
   try {
     const json = await response.json();
     return {
@@ -788,9 +796,10 @@ async function fetchRepoMeta(repoPath) {
       // GitHub redirects a renamed repository to its canonical name; the
       // redirected API response reports the new full_name.
       fullName: typeof json.full_name === 'string' ? json.full_name : null,
+      pushedAt: typeof json.pushed_at === 'string' ? json.pushed_at : null,
     };
   } catch {
-    return { archived: false, description: null, fullName: null };
+    return { archived: false, description: null, fullName: null, pushedAt: null };
   }
 }
 
@@ -1168,13 +1177,55 @@ function privateRecord(entry, tracker, prev) {
     delisted: Boolean(entry.delisted),
     lab: null,
     nuked: Boolean(entry.nuked),
+    externalUrl: null,
+    stale: false,
+    archiveReason: null,
   };
   if (rec.delisted) rec.anomalies.push('delisted');
   if (rec.nuked) rec.anomalies.push('nuked');
   return rec;
 }
 
+// A PortWatch Lab build can live outside GitHub (e.g. codefloe.com, a Forgejo
+// host). It is still part of the leaderboard, but it cannot be cloned or
+// packaged here: show its Lab score and link to the original host.
+function externalRecord(entry, prevState) {
+  return {
+    repo: entry.repo,
+    source: 'lab',
+    id: entry.id || null,
+    branch: null,
+    headSha: null,
+    cacheSha: null,
+    status: 'external',
+    files: 0,
+    codeLines: null,
+    archiveLines: null,
+    observation: null,
+    anomalies: [],
+    error: false,
+    archive: null,
+    archiveUrl: null,
+    renamedTo: null,
+    description: 'PortWatch Lab build（非 GitHub 仓库）',
+    completion: entry.lab && Number.isFinite(entry.lab.score) ? entry.lab.score : (prevState && prevState.completion) || null,
+    archived: false,
+    sourceOnly: false,
+    mirror: null,
+    name: entry.name || (prevState && prevState.name) || null,
+    delisted: Boolean(entry.delisted),
+    extra: false,
+    lab: entry.lab || null,
+    nuked: Boolean(entry.nuked),
+    externalUrl: `https://${entry.repo}`,
+    stale: false,
+    archiveReason: null,
+  };
+}
+
 async function syncRepo(entry, prevState, tracker, name, tools) {
+  if (entry.external) return externalRecord(entry, prevState);
+
   const rec = {
     repo: entry.repo,
     source: entry.source,
@@ -1202,6 +1253,9 @@ async function syncRepo(entry, prevState, tracker, name, tools) {
     extra: Boolean(entry.extra || (prevState && prevState.extra)),
     lab: entry.lab || null,
     nuked: Boolean(entry.nuked),
+    externalUrl: null,
+    stale: false,
+    archiveReason: null,
   };
 
   const goodDir = path.join(GOOD_ROOT, name);
@@ -1336,6 +1390,8 @@ async function syncRepo(entry, prevState, tracker, name, tools) {
     rec.renamedTo = meta.fullName;
   }
   rec.archived = meta.archived || trackerArchived(tracker, entry.repo);
+  const pushedMs = meta.pushedAt ? Date.parse(meta.pushedAt) : NaN;
+  rec.stale = Number.isFinite(pushedMs) && Date.now() - pushedMs >= STALE_ARCHIVE_MS;
   if (rec.archived) rec.anomalies.push('frozen');
 
   if (rec.observation) {
@@ -1362,33 +1418,44 @@ async function syncRepo(entry, prevState, tracker, name, tools) {
     rec.files = fileCount(goodDir);
     rec.sourceOnly = !isDir(path.join(goodDir, '.git'));
     if (rec.archiveLines === null) rec.archiveLines = countCodeLinesInDir(goodDir).lines;
-    // The copy was written to the cache above, so trimming it here keeps the
-    // cache complete while the published zip only carries the pointer notes.
-    // Unreachable repositories are skipped: their GitHub link would be dead.
-    const ref = rec.cacheSha || rec.headSha;
-    const replaced = rec.status === 'accessible' ? pruneDiagnostics(goodDir, entry.repo, ref) : [];
-    const media = rec.status === 'accessible' ? pruneMedia(goodDir, entry.repo, ref) : { removed: [], added: [] };
-    if (replaced.length) {
-      console.log(`  > ${entry.repo}: replaced ${replaced.length} oversized diagnostics file(s) in the archive`);
-    }
-    if (media.removed.length) {
-      console.log(`  > ${entry.repo}: removed ${media.removed.length} media file(s) in ${media.added.length} folder(s)`);
-    }
-    rec.archive = makeArchive(goodDir, name, { replaced, removed: media.removed, added: media.added });
-    if (rec.archive) {
-      const archiveBytes = archiveSizeOf(rec.archive);
-      // A delisted repository that is still reachable can be linked just like
-      // any other: only a frozen row must keep serving its old copy.
-      const publishable = rec.status === 'accessible' && !rec.observation;
-      if (archiveBytes !== null && archiveBytes > ARCHIVE_SIZE_LIMIT && publishable) {
-        // Too large for GitHub Pages: keep the cache entry, but serve GitHub's
-        // own zip from the page instead of uploading a copy.
-        fs.rmSync(path.join(ARCHIVES_DIR, rec.archive), { force: true });
-        rec.archiveUrl = githubZipUrl(entry.repo, rec.branch);
-        console.log(
-          `  > ${entry.repo}: zip ${fmtBytes(archiveBytes)} > 100 MB, linking ${rec.archiveUrl} instead of publishing a copy`,
-        );
-        rec.archive = null;
+    // A delisted repository that is still reachable can be linked just like
+    // any other: only a frozen row must keep serving its old copy.
+    const publishable = rec.status === 'accessible' && !rec.observation;
+    if (publishable && rec.stale) {
+      // Nothing pushed for five days: the cache still holds the copy, but the
+      // page does not need to carry it (the site is close to the 1 GB limit).
+      rec.archiveUrl = githubZipUrl(entry.repo, rec.branch);
+      rec.archiveReason = 'stale';
+      console.log(
+        `  > ${entry.repo}: last push ${meta.pushedAt}, linking GitHub's zip instead of publishing a copy`,
+      );
+    } else {
+      // The copy was written to the cache above, so trimming it here keeps the
+      // cache complete while the published zip only carries the pointer notes.
+      // Unreachable repositories are skipped: their GitHub link would be dead.
+      const ref = rec.cacheSha || rec.headSha;
+      const replaced = rec.status === 'accessible' ? pruneDiagnostics(goodDir, entry.repo, ref) : [];
+      const media = rec.status === 'accessible' ? pruneMedia(goodDir, entry.repo, ref) : { removed: [], added: [] };
+      if (replaced.length) {
+        console.log(`  > ${entry.repo}: replaced ${replaced.length} oversized diagnostics file(s) in the archive`);
+      }
+      if (media.removed.length) {
+        console.log(`  > ${entry.repo}: removed ${media.removed.length} media file(s) in ${media.added.length} folder(s)`);
+      }
+      rec.archive = makeArchive(goodDir, name, { replaced, removed: media.removed, added: media.added });
+      if (rec.archive) {
+        const archiveBytes = archiveSizeOf(rec.archive);
+        if (archiveBytes !== null && archiveBytes > ARCHIVE_SIZE_LIMIT && publishable) {
+          // Too large for GitHub Pages: keep the cache entry, but serve GitHub's
+          // own zip from the page instead of uploading a copy.
+          fs.rmSync(path.join(ARCHIVES_DIR, rec.archive), { force: true });
+          rec.archiveUrl = githubZipUrl(entry.repo, rec.branch);
+          rec.archiveReason = 'size';
+          console.log(
+            `  > ${entry.repo}: zip ${fmtBytes(archiveBytes)} > 100 MB, linking ${rec.archiveUrl} instead of publishing a copy`,
+          );
+          rec.archive = null;
+        }
       }
     }
   } else if (rec.observation) {
@@ -1497,20 +1564,25 @@ function generatePages(results) {
       const archiveSize = archiveSizeOf(rec.archive);
       const hasArchive = Boolean(rec.archive);
       const isPrivate = rec.status === 'private';
+      const isExternal = rec.status === 'external';
       const isCandidate = rec.source === 'candidate';
       const group = rankGroupOf(rec);
 
       const statusBadge = isPrivate
         ? '<span class="badge priv">私有</span>'
-        : rec.status === 'accessible'
-          ? '<span class="badge ok">可访问</span>'
-          : '<span class="badge bad">不可访问</span>';
+        : isExternal
+          ? '<span class="badge ext">外部</span>'
+          : rec.status === 'accessible'
+            ? '<span class="badge ok">可访问</span>'
+            : '<span class="badge bad">不可访问</span>';
       const anomalyBadges = (rec.anomalies || [])
         .map((anomaly) => `<span class="badge anom">${htmlEscape(ANOMALY_LABELS[anomaly] || anomaly)}</span>`)
         .join('');
 
       const repoCell = rec.repo
-        ? `<a href="https://github.com/${htmlEscape(rec.repo)}" target="_blank" rel="noopener">${htmlEscape(rec.repo)}</a>`
+        ? isExternal
+          ? `<a href="${attrEscape(rec.externalUrl || `https://${rec.repo}`)}" target="_blank" rel="noopener">${htmlEscape(rec.repo)}</a>`
+          : `<a href="https://github.com/${htmlEscape(rec.repo)}" target="_blank" rel="noopener">${htmlEscape(rec.repo)}</a>`
         : `<span class="private-name">${htmlEscape(rec.name || rec.id || 'private build')}</span>`;
       const sourceTag = [
         rec.source === 'lab' ? '<span class="tag lab">Lab</span>' : '',
@@ -1519,6 +1591,7 @@ function generatePages(results) {
 
       const subParts = [];
       if (isPrivate) subParts.push('私有 build · 无公开仓库');
+      else if (isExternal) subParts.push('非 GitHub 仓库 · 仅 Lab 评分');
       else {
         if (rec.branch) subParts.push(rec.branch);
         if (rec.files) subParts.push(`${fmtNum(rec.files)} 文件`);
@@ -1537,7 +1610,7 @@ function generatePages(results) {
           : `<div class="bar ${completionClass(completion)}" role="img" aria-label="完成度 ${completion}%"><span style="width:${Math.max(0, Math.min(100, completion))}%"></span></div><span class="pct">${completion}%</span>`;
 
       const linesCell =
-        isPrivate || !Number.isFinite(rec.codeLines)
+        isPrivate || isExternal || !Number.isFinite(rec.codeLines)
           ? '<span class="muted">—</span>'
           : (() => {
               const delta = Number.isFinite(rec.archiveLines) ? rec.codeLines - rec.archiveLines : 0;
@@ -1549,11 +1622,11 @@ function generatePages(results) {
       const archiveCell = rec.archive
         ? `<a class="btn" href="archives/${encodeURIComponent(rec.archive)}" download>下载${archiveSize ? ` · ${fmtBytes(archiveSize)}` : ''}</a>`
         : rec.archiveUrl
-          ? `<a class="btn" href="${attrEscape(rec.archiveUrl)}" target="_blank" rel="noopener" title="副本 zip 超过 100 MB，不发布站内副本，直接使用 GitHub 的 zip（仍照常存 cache）">GitHub ZIP</a>`
+          ? `<a class="btn" href="${attrEscape(rec.archiveUrl)}" target="_blank" rel="noopener" title="${rec.archiveReason === 'stale' ? '超过 5 天没有更新，不发布站内副本，直接使用 GitHub 的 zip（仍照常存 cache）' : '副本 zip 超过 100 MB，不发布站内副本，直接使用 GitHub 的 zip（仍照常存 cache）'}">GitHub ZIP</a>`
           : '<span class="muted">—</span>';
 
       const search = `${displayName} ${rec.id || ''} ${fullDesc}`.toLowerCase();
-      const empty = isPrivate ? ' empty' : '';
+      const empty = isPrivate || isExternal ? ' empty' : '';
 
       return `  <tr class="${isCandidate ? 'candidate' : ''}${rec.nuked ? ' nuked' : ''}" data-status="${attrEscape(rec.status)}" data-source="${attrEscape(rec.source || '')}" data-group="${group}" data-anomalies="${attrEscape((rec.anomalies || []).join(' '))}" data-completion="${completion === null ? -1 : completion}" data-lines="${rec.codeLines ?? 0}" data-archive-lines="${rec.archiveLines ?? 0}" data-has-archive="${hasArchive ? 1 : 0}" data-name="${attrEscape(displayName.toLowerCase())}" data-search="${attrEscape(search)}">
     <td class="rank" data-label="#">${index + 1}</td>
@@ -1683,6 +1756,7 @@ td.status { min-width: 7.5rem; }
 .badge.bad { background: var(--badbg); color: var(--bad); }
 .badge.anom { background: var(--warnbg); color: var(--warn); }
 .badge.priv { background: var(--privbg); color: var(--priv); }
+.badge.ext { background: #eef2ff; color: #3730a3; }
 td.desc { max-width: 22rem; }
 td.completion { min-width: 7rem; }
 .bar { height: 7px; margin-bottom: .2rem; border-radius: 999px; background: #e5e7eb; overflow: hidden; }
@@ -1768,6 +1842,7 @@ footer a { color: var(--accent); }
       <option value="all">全部</option>
       <option value="accessible">可访问</option>
       <option value="private">私有</option>
+      <option value="external">外部</option>
       <option value="inaccessible">不可访问</option>
     </select>
   </div>
@@ -1832,7 +1907,8 @@ ${rows}
   <summary>说明与图例</summary>
   <p><b>当前行数</b>为远端最新提交的有效代码行（不含空行和整行注释）；<b>归档行数</b>为页面提供下载的副本的行数；<b>±</b> 为当前相对归档的差值，红色表示归档副本比当前多（冻结的旧副本）。</p>
   <p><b>可访问</b> 正常获取；<b>不可访问</b> 当前无法获取；<b>私有</b> portwatch 收录但没有公开仓库/代码；<b>镜像</b> 原仓库不可访问，副本来自镜像源；<b>已移出 portwatch 列表</b> 不再出现在 tracker 中，但保留；<b>已转为私有</b> 仍收录在 portwatch，但仓库已转回私有/下线，页面保留最后一版公开副本；<b>观察 n/3</b> 缩水后每轮增长 &gt;40 行才计入的恢复进度；<b>不可恢复</b> 有效行数跌破基线的 5%；<b>候选</b> 是 portwatch 未收录的候选/副本。</p>
-  <p><b>GitHub ZIP</b> 副本 zip 超过 100 MB，不发布站内副本，按钮直接指向 GitHub 的 zip；该副本仍照常存入 Actions cache。</p>
+  <p><b>GitHub ZIP</b> 副本 zip 超过 100 MB，或仓库超过 5 天没有新的 push 时，不发布站内副本，按钮直接指向 GitHub 的 zip；该副本仍照常存入 Actions cache。</p>
+  <p><b>外部</b> 是 PortWatch Lab 里不在 GitHub 上的 build（如 codefloe.com），只显示 Lab 分和原站链接，不 clone、不归档。</p>
   <p><b>完成度</b>：能对上 PortWatch Lab（community.json）的 build 用 Lab 社区实测分（取计入排名的 RT 模式，需 ≥25 testers 且 perf/render/memory 三部分都测到）；其余用 portwatch tracker 的手工分。Lab 主榜行排在前面，tracker 行其次，<b>已下架</b>（DMCA 等）的行灰显并排在最后。</p>
 </details>
 
@@ -1975,7 +2051,7 @@ ${rows}
   fs.writeFileSync(INDEX_HTML, html);
 
   const runnersJson = {
-    schema: 4,
+    schema: 5,
     metricVersion: METRIC_VERSION,
     generatedAt: generatedIso,
     trackerUrl: TRACKER_URL,
@@ -2003,6 +2079,9 @@ ${rows}
       error: rec.error,
       archive: rec.archive || null,
       archiveUrl: rec.archiveUrl || null,
+      archiveReason: rec.archiveReason || null,
+      externalUrl: rec.externalUrl || null,
+      stale: Boolean(rec.stale),
       renamedTo: rec.renamedTo || null,
       archiveSize: archiveSizeOf(rec.archive),
       description: rec.description,
@@ -2138,6 +2217,7 @@ async function main() {
   for (const entry of entries) {
     entry.nuked = isNuked(entry);
     if (entry.repo) {
+      entry.external = !isGithubRepo(entry.repo);
       const lab = labByRepo.get(entry.repo.toLowerCase());
       if (lab) {
         entry.lab = lab;
@@ -2149,7 +2229,15 @@ async function main() {
   }
   for (const lab of labViews) {
     if (entries.some((entry) => entry.repo && entry.repo.toLowerCase() === lab.repo.toLowerCase())) continue;
-    entries.push({ repo: lab.repo, source: 'lab', id: lab.buildId, name: lab.name, lab, nuked: false });
+    entries.push({
+      repo: lab.repo,
+      source: 'lab',
+      id: lab.buildId,
+      name: lab.name,
+      lab,
+      nuked: false,
+      external: !isGithubRepo(lab.repo),
+    });
   }
 
   const names = assignNames(entries.filter((entry) => entry.repo));
@@ -2200,6 +2288,9 @@ async function main() {
         delisted: Boolean(entry.delisted),
         lab: entry.lab || null,
         nuked: Boolean(entry.nuked),
+        externalUrl: null,
+        stale: false,
+        archiveReason: null,
       };
       if (entry.delisted) rec.anomalies.push('delisted');
       if (entry.nuked) rec.anomalies.push('nuked');
