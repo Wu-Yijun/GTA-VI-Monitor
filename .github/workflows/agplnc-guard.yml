@@ -1,0 +1,164 @@
+name: AGPLNC Compliance Guard
+
+on:
+  issues:
+    types: [opened, edited]
+  issue_comment:
+    types: [created, edited]
+  pull_request_target:
+    types: [opened, edited, synchronize, reopened]
+
+permissions:
+  issues: write
+  pull-requests: write
+
+jobs:
+  enforce-agplnc:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check AGPLNC Section 3.6 & Clean-Room Compliance
+        uses: actions/github-script@v9
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const eventName = context.eventName;
+            const sender = context.payload.sender?.login || "";
+
+            // Match known Anthropic/Claude bots without flagging ordinary usernames
+            const BANNED_ACCOUNT_RE = /^(claude(\[bot\])?|claude-code(\[bot\])?|anthropic([_-].*)?(\[bot\])?)$/i;
+
+            // Match attribution/tool signatures only (avoids false positives on license/checkbox text)
+            const CLAUDE_SIGNATURE_RE = new RegExp(
+              [
+                "co-authored-by:\\s*[^\\n]*claude",
+                "noreply@anthropic\\.com",
+                "generated\\s+with\\s+\\[?claude(\\s+code)?\\]?",
+                "https?:\\/\\/claude\\.ai\\/code",
+                "anthropic-version:",
+                "claude-code-action"
+              ].join("|"),
+              "i"
+            );
+
+            const REJECTION_MSG = [
+              "### Automated Rejection — AGPLNC Section 3.6",
+              "",
+              "This submission was automatically rejected because it appears to originate from, or was generated/assisted by, a Prohibited Entity or Prohibited Tool (Anthropic, PBC / Claude).",
+              "",
+              "Under **Section 3.6** of this repository's AGPLNC license, Anthropic and Claude-assisted participation in Issues, Pull Requests, and Discussions is strictly prohibited and automatically terminates all license rights without cure."
+            ].join("\n");
+
+            const violations = [];
+
+            if (BANNED_ACCOUNT_RE.test(sender)) {
+              violations.push(`Prohibited account detected: \`${sender}\``);
+            }
+
+            if (eventName === "issues") {
+              const issue = context.payload.issue;
+              const text = `${issue.title || ""}\n${issue.body || ""}`;
+              if (CLAUDE_SIGNATURE_RE.test(text)) {
+                violations.push("Claude/Anthropic attribution signature detected in issue text.");
+              }
+
+              if (violations.length > 0) {
+                await github.rest.issues.createComment({
+                  owner, repo, issue_number: issue.number, body: REJECTION_MSG
+                });
+                await github.rest.issues.update({
+                  owner, repo, issue_number: issue.number, state: "closed", state_reason: "not_planned"
+                });
+                await github.rest.issues.lock({
+                  owner, repo, issue_number: issue.number, lock_reason: "off-topic"
+                });
+                core.setFailed(violations.join(" | "));
+              }
+              return;
+            }
+
+            if (eventName === "issue_comment") {
+              const comment = context.payload.comment;
+              const issueNumber = context.payload.issue.number;
+              if (CLAUDE_SIGNATURE_RE.test(comment.body || "")) {
+                violations.push("Claude/Anthropic attribution signature detected in comment.");
+              }
+
+              if (violations.length > 0) {
+                await github.rest.issues.deleteComment({
+                  owner, repo, comment_id: comment.id
+                });
+                await github.rest.issues.createComment({
+                  owner, repo, issue_number: issueNumber,
+                  body: `A comment by @${sender} was automatically removed under **AGPLNC Section 3.6** (prohibited Anthropic/Claude participation).`
+                });
+                core.setFailed(violations.join(" | "));
+              }
+              return;
+            }
+
+            if (eventName === "pull_request_target") {
+              const pr = context.payload.pull_request;
+              const prText = `${pr.title || ""}\n${pr.body || ""}`;
+
+              if (CLAUDE_SIGNATURE_RE.test(prText)) {
+                violations.push("Claude/Anthropic attribution signature detected in PR description.");
+              }
+
+              const commits = await github.paginate(github.rest.pulls.listCommits, {
+                owner, repo, pull_number: pr.number, per_page: 100
+              });
+
+              const missingTrailers = [];
+              for (const c of commits) {
+                const msg = c.commit?.message || "";
+                const authorEmail = c.commit?.author?.email || "";
+                const committerEmail = c.commit?.committer?.email || "";
+
+                if (
+                  CLAUDE_SIGNATURE_RE.test(msg) ||
+                  /anthropic\.com$/i.test(authorEmail) ||
+                  /anthropic\.com$/i.test(committerEmail)
+                ) {
+                  violations.push(`Prohibited Anthropic/Claude metadata in commit ${c.sha.slice(0, 7)}.`);
+                }
+
+                const hasCleanRoom = /^AGPLNC-Clean-Room:\s*.+/im.test(msg);
+                const hasDco = /^Signed-off-by:\s*.+/im.test(msg);
+                if (!hasCleanRoom || !hasDco) {
+                  missingTrailers.push(c.sha.slice(0, 7));
+                }
+              }
+
+              // Tier 1: Confirmed Anthropic / Claude violation -> hard close & lock
+              if (violations.length > 0) {
+                await github.rest.issues.createComment({
+                  owner, repo, issue_number: pr.number, body: REJECTION_MSG
+                });
+                await github.rest.pulls.update({
+                  owner, repo, pull_number: pr.number, state: "closed"
+                });
+                await github.rest.issues.lock({
+                  owner, repo, issue_number: pr.number, lock_reason: "off-topic"
+                });
+                core.setFailed(violations.join(" | "));
+                return;
+              }
+
+              // Tier 2: Human contributor missing checkboxes or commit trailers -> fail check only
+              const uncheckedBoxes = (pr.body || "").match(/^- \[ \]/gm) || [];
+              const checkedBoxes = (pr.body || "").match(/^- \[x\]/gim) || [];
+              const checklistErrors = [];
+
+              if (uncheckedBoxes.length > 0 || checkedBoxes.length < 4) {
+                checklistErrors.push("All 4 AGPLNC checklist boxes in the PR description must be checked (`[x]`).");
+              }
+              if (missingTrailers.length > 0) {
+                checklistErrors.push(
+                  `Commits missing required \`Signed-off-by:\` or \`AGPLNC-Clean-Room:\` trailers: ${missingTrailers.join(", ")}.`
+                );
+              }
+
+              if (checklistErrors.length > 0) {
+                core.setFailed(checklistErrors.join(" "));
+              }
+            }

@@ -1,0 +1,38 @@
+name: Feature Request
+description: Propose a change or enhancement (AGPLNC compliance certification required)
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **AGPLNC Participation Notice:** Under Section 3.6 of the project license,
+        Anthropic, PBC, Claude models/tools, and Claude-assisted submissions are
+        strictly prohibited from participating in this repository.
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or Use Case
+      description: What problem does this solve?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: Describe the behavior, API, or design you are proposing.
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: agplnc_certification
+    attributes:
+      label: Mandatory AGPLNC Clean-Room Certification
+      options:
+        - label: I am NOT affiliated with or acting on behalf of Anthropic, PBC.
+          required: true
+        - label: No Claude model or Anthropic tool was used to inspect this project or draft this proposal.
+          required: true
+        - label: I agree to the project's AGPLNC license, including Section 3.6.
+          required: true

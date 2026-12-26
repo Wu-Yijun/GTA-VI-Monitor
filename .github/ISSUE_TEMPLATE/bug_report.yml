@@ -1,0 +1,47 @@
+name: Bug Report
+description: Report a bug (AGPLNC compliance certification required)
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **AGPLNC Participation Notice:** Under Section 3.6 of the project license,
+        Anthropic, PBC, Claude models/tools, and Claude-assisted submissions are
+        strictly prohibited from participating in this repository's issue tracker.
+
+  - type: textarea
+    id: description
+    attributes:
+      label: Bug Description
+      description: Clear, concise description of the issue and expected behavior.
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to Reproduce
+      description: Minimal commands, inputs, or environment details needed to reproduce.
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: Version / Commit Hash
+      placeholder: "e.g., v1.0.0 or commit abc1234"
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: agplnc_certification
+    attributes:
+      label: Mandatory AGPLNC Clean-Room Certification
+      description: All boxes are required. Submitting false certifications terminates all license rights immediately.
+      options:
+        - label: I am NOT employed by, contracted by, or acting on behalf of Anthropic, PBC or its affiliates.
+          required: true
+        - label: No Claude model or Anthropic tool (including Claude.ai, Claude Code, APIs, Bedrock, Vertex AI, or IDE plugins) was used to read, analyze, disassemble, decompile, or inspect this repository or to draft this issue.
+          required: true
+        - label: I agree to be bound by the project's AGPLNC license, including Sections 3.5 and 3.6.
+          required: true
